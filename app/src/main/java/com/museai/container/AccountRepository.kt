@@ -67,6 +67,8 @@ class AccountRepository(context: Context) {
                             sessionExpired = obj.optBoolean("sessionExpired", false),
                             unreadCount = obj.optInt("unreadCount", 0),
                             pendingApprovalsCount = obj.optInt("pendingApprovalsCount", 0),
+                            autoApprovedCount = obj.optInt("autoApprovedCount", 0),
+                            lastAutoApprovedAtEpochMs = obj.optLong("lastAutoApprovedAtEpochMs", 0L),
                             scheduledTasks = obj.optJSONArray("scheduledTasks")?.let { arr ->
                                 buildList(arr.length()) {
                                     for (j in 0 until arr.length()) {
@@ -132,6 +134,8 @@ class AccountRepository(context: Context) {
                     put("sessionExpired", account.sessionExpired)
                     put("unreadCount", account.unreadCount)
                     put("pendingApprovalsCount", account.pendingApprovalsCount)
+                    put("autoApprovedCount", account.autoApprovedCount)
+                    put("lastAutoApprovedAtEpochMs", account.lastAutoApprovedAtEpochMs)
                     if (account.scheduledTasks.isNotEmpty()) {
                         put("scheduledTasks", JSONArray(account.scheduledTasks))
                     }

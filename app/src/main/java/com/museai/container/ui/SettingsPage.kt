@@ -23,9 +23,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.HowToVote
 import androidx.compose.material.icons.rounded.MarkChatUnread
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,7 +35,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -56,16 +63,19 @@ fun SettingsPage(
     updateStatusMessage: String?,
     cardSoundEnabled: Boolean,
     backgroundMonitorEnabled: Boolean,
+    autoApproveEnabled: Boolean,
     warmCount: Int,
     profileStorageBytes: Long,
     onCheckUpdateClick: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
     onToggleCardSound: (Boolean) -> Unit,
     onToggleBackgroundMonitor: (Boolean) -> Unit,
+    onToggleAutoApprove: (Boolean) -> Unit,
     onCloseAllWarmTabs: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    var showAutoApproveConfirm by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -262,6 +272,52 @@ fun SettingsPage(
                             checked = backgroundMonitorEnabled,
                             onCheckedChange = onToggleBackgroundMonitor
                         )
+
+                        HorizontalDivider(
+                            color = MuseColors.BorderSubtle,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+
+                        SettingsToggleRow(
+                            icon = Icons.Rounded.HowToVote,
+                            title = "Auto-Approve",
+                            subtitle = "Otomatis klik Approve di akun aktif di RAM, termasuk yang berjalan di latar belakang",
+                            checked = autoApproveEnabled,
+                            onCheckedChange = { value ->
+                                if (value && !autoApproveEnabled) {
+                                    showAutoApproveConfirm = true
+                                } else {
+                                    onToggleAutoApprove(value)
+                                }
+                            }
+                        )
+
+                        if (showAutoApproveConfirm) {
+                            AlertDialog(
+                                onDismissRequest = { showAutoApproveConfirm = false },
+                                title = { Text("Nyalakan Auto-Approve?") },
+                                text = {
+                                    Text(
+                                        "Muse akan otomatis menyetujui permintaan persetujuan agen " +
+                                            "di semua akun yang aktif di RAM, termasuk akun di latar belakang. " +
+                                            "Matikan kapan saja di sini untuk kembali meninjau setiap persetujuan secara manual."
+                                    )
+                                },
+                                confirmButton = {
+                                    TextButton(
+                                        onClick = {
+                                            showAutoApproveConfirm = false
+                                            onToggleAutoApprove(true)
+                                        }
+                                    ) { Text("Nyalakan") }
+                                },
+                                dismissButton = {
+                                    TextButton(
+                                        onClick = { showAutoApproveConfirm = false }
+                                    ) { Text("Batal") }
+                                }
+                            )
+                        }
                     }
                 }
             }

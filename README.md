@@ -67,6 +67,7 @@ Unduh file installer langsung tanpa perlu build ulang:
 - **Avatar Galeri & Tema Kartu**: Pilih foto langsung dari galeri HP (tersimpan lokal secara permanen), pakai 7 ikon bawaan, atau ganti 6 tema gradien kartu.
 - **Toolbar Navigasi di Atas WebView**: Tombol **Home**, dropdown **Ganti Akun** cepat (beserta avatar dan sisa kuota), **Sync Kuota**, **Reload**, serta pintasan **Chats**, **Search**, dan **Settings** tanpa menutupi layar chat.
 - **Badge Pesan Masuk Dalam Aplikasi**: Tab akun yang aktif di RAM tetap memantau balasan baru di latar belakang dan menyalakan ikon pesan merah di kartu akun, grid mini, bottom bar, serta dropdown toolbar. Begitu akun dibuka, badge otomatis hilang.
+- **Auto-Approve (Opsional, default mati)**: Saat diaktifkan di Pengaturan, aplikasi otomatis mengklik tombol persetujuan Muse pada akun yang aktif di RAM, termasuk yang berjalan di latar belakang, dengan hitungan audit per akun pada kartu akun. Akun yang belum dibuka tidak dipindai.
 - **Auto-Update dari GitHub Releases**: Otomatis memeriksa rilis terbaru dari repo GitHub saat aplikasi dibuka, menampilkan banner & popup catatan rilis, mengunduh APK dengan progress bar, dan membuka installer Android langsung dari dalam aplikasi.
 - **Monitor & Manajemen Sesi**: Pantau waktu respon `muse.ai`, pemakaian RAM perangkat, heap aplikasi, grafik aktivitas 7 hari, status kuota semua akun dengan tombol `Sync` / `Buka`, serta tombol **Bebaskan** untuk melegakan memori WebView tanpa menghapus login.
 

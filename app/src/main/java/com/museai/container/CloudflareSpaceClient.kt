@@ -49,35 +49,44 @@ data class SpaceMessage(
 )
 
 internal class CloudflareSpaceClient(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val store = SpaceStore(context)
     private val secureRandom = SecureRandom()
 
     fun loadConfig(): SpaceConfig {
-        var baseUrl = (prefs.getString(KEY_BASE_URL, "") ?: "").trim()
-        var roomName = (prefs.getString(KEY_ROOM_NAME, "") ?: "").trim()
-        var token = (prefs.getString(KEY_TOKEN, "") ?: "").trim()
-        val displayName = (prefs.getString(KEY_DISPLAY_NAME, "Anda") ?: "Anda").trim().ifEmpty { "Anda" }
+        var baseUrl = store.baseUrl().ifEmpty { DEFAULT_SPACE_URL }
+        val rooms = store.loadRooms()
+        var room = rooms.firstOrNull { it.name == store.activeRoomName() } ?: rooms.firstOrNull()
+        var dirty = room == null
 
-        var dirty = false
-        if (baseUrl.isEmpty()) {
-            baseUrl = DEFAULT_SPACE_URL
-            dirty = true
+        if (room == null) {
+            room = SpaceRoom(generatePrivateRoomId(), generatePrivateToken(), "Anda")
+        }
+        if (room.unreadableTokenEnc != null && room.token.isEmpty()) {
+            // Token ada di disk tapi tidak bisa didekripsi (Keystore
+            // berubah / dipulihkan di HP lain). Jangan buat token baru yang
+            // menimpa room lama diam-diam: minta pengguna mengatur ulang.
+            return SpaceConfig(
+                baseUrl = baseUrl,
+                roomName = room.name,
+                token = "",
+                displayName = room.displayName
+            )
         }
         val usingDefaultServer = baseUrl.equals(DEFAULT_SPACE_URL, ignoreCase = true)
-        if (roomName.isEmpty() || (usingDefaultServer && roomName == "main" && token.isEmpty())) {
-            roomName = generatePrivateRoomId()
+        if (usingDefaultServer && room.name == "main" && room.token.isEmpty()) {
+            room = room.copy(name = generatePrivateRoomId())
             dirty = true
         }
-        if (usingDefaultServer && token.isEmpty()) {
-            token = generatePrivateToken()
+        if (usingDefaultServer && room.token.isEmpty()) {
+            room = room.copy(token = generatePrivateToken())
             dirty = true
         }
 
         val config = SpaceConfig(
             baseUrl = baseUrl,
-            roomName = roomName,
-            token = token,
-            displayName = displayName
+            roomName = room.name,
+            token = room.token,
+            displayName = room.displayName
         )
         return if (dirty) saveConfig(config) else config
     }
@@ -89,14 +98,44 @@ internal class CloudflareSpaceClient(context: Context) {
             token = config.token.trim(),
             displayName = config.displayName.trim().ifEmpty { "Anda" }
         )
-        prefs.edit()
-            .putString(KEY_BASE_URL, clean.baseUrl)
-            .putString(KEY_ROOM_NAME, clean.roomName)
-            .putString(KEY_TOKEN, clean.token)
-            .putString(KEY_DISPLAY_NAME, clean.displayName)
-            .apply()
+        val existing = store.loadRooms().firstOrNull { it.name == clean.roomName }
+        store.setBaseUrl(clean.baseUrl)
+        store.upsertRoom(
+            SpaceRoom(
+                clean.roomName,
+                clean.token,
+                clean.displayName,
+                // Menyimpan token kosong tidak boleh menghapus token lama
+                // yang gagal didekripsi; token baru yang sah menghapusnya.
+                unreadableTokenEnc = if (clean.token.isEmpty()) {
+                    existing?.unreadableTokenEnc
+                } else {
+                    null
+                }
+            )
+        )
         return clean
     }
+
+    /** Daftar semua room yang tersimpan (terbaru di akhir). */
+    fun listRooms(): List<SpaceRoom> = store.loadRooms()
+
+    fun activeRoomName(): String = store.activeRoomName()
+
+    /** Jadikan room tertentu aktif; null bila room tidak ada. */
+    fun selectRoom(name: String): SpaceConfig? {
+        if (store.loadRooms().none { it.name == name }) return null
+        store.setActiveRoom(name)
+        return loadConfig()
+    }
+
+    fun removeRoom(name: String) {
+        store.removeRoom(name)
+    }
+
+    fun exportBackup(): String = store.exportJson()
+
+    fun importBackup(text: String): Int = store.importJson(text)
 
     fun createFreshPrivateConfig(currentDisplayName: String): SpaceConfig {
         return saveConfig(
@@ -151,7 +190,7 @@ internal class CloudflareSpaceClient(context: Context) {
             runSafeNetwork("Gagal memuat pesan grup", retryOnce = true) {
                 require(config.isConfigured) { "Layanan ruang grup belum siap" }
                 val encodedRoom = URLEncoder.encode(config.normalizedRoom, "UTF-8")
-                val endpoint = "${config.normalizedBaseUrl}/api/messages?room=$encodedRoom&after=$afterId&limit=100"
+                val endpoint = "${config.normalizedBaseUrl}/api/messages?room=$encodedRoom&after=$afterId&limit=$PAGE_LIMIT"
                 val conn = openConnection(endpoint, "GET", config.token)
                 try {
                     val code = conn.responseCode
@@ -346,10 +385,18 @@ internal class CloudflareSpaceClient(context: Context) {
     fun buildAgentInstructionPrompt(config: SpaceConfig, member: RoomMember): String {
         val url = config.normalizedBaseUrl.ifBlank { DEFAULT_SPACE_URL }
         val room = config.normalizedRoom
-        val authFlag = if (config.token.isNotBlank()) {
-            " -H \"Authorization: Bearer ${config.token}\""
-        } else {
-            ""
+        // Agent memanggil API langsung, jadi butuh Bearer room DAN header X-Muse-Client
+        // (gate client-key worker menolak request tanpa header itu dengan 403).
+        val authFlag = buildString {
+            if (config.token.isNotBlank()) {
+                // Token asli, bukan placeholder: agent yang diundang harus
+                // benar-benar bisa autentikasi ke worker. Menyalin "***"
+                // membuat agent "join" tapi selalu 401.
+                append(" -H \"Authorization: Bearer ${config.token}\"")
+            }
+            if (DEFAULT_CLIENT_KEY.isNotBlank()) {
+                append(" -H \"X-Muse-Client: $DEFAULT_CLIENT_KEY\"")
+            }
         }
         return buildString {
             appendLine("Kamu terhubung ke grup diskusi bersama bernama Muse Space.")
@@ -382,6 +429,10 @@ internal class CloudflareSpaceClient(context: Context) {
             }
             if (token.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $token")
+            } else {
+                // Tanpa token, worker bisa mengklaim room dengan hash kosong
+                // pada sentuhan pertama. Tolak di sini, jangan kirim.
+                error("Token room kosong atau tidak terbaca. Atur ulang di Pengaturan Space.")
             }
         }
     }
@@ -418,11 +469,8 @@ internal class CloudflareSpaceClient(context: Context) {
         private val DEFAULT_CLIENT_KEY: String by lazy {
             decodeObfuscated(BuildConfig.SPACE_CK_HEX, BuildConfig.SPACE_MASK_HEX)
         }
-        private const val PREFS_NAME = "muse_cloudflare_space"
-        private const val KEY_BASE_URL = "base_url"
-        private const val KEY_ROOM_NAME = "room_name"
-        private const val KEY_TOKEN = "token"
-        private const val KEY_DISPLAY_NAME = "display_name"
+        /** Jumlah pesan per halaman yang diminta client; server memakai 100 sebagai default. */
+        const val PAGE_LIMIT = 100
         private val URL_REDACT_REGEX = Regex("https?://[^\\s\"']+", RegexOption.IGNORE_CASE)
         private val HOST_REDACT_REGEX = Regex("\\b[a-z0-9-]+(?:\\.[a-z0-9-]+)+\\.(?:dev|com|net|org|io|app|id)\\b", RegexOption.IGNORE_CASE)
 

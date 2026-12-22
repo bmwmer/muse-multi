@@ -156,12 +156,14 @@ fun AccountSwitcherScreen(
     hasDownloadedApk: Boolean = false,
     cardSoundEnabled: Boolean = true,
     backgroundMonitorEnabled: Boolean = true,
+    autoApproveEnabled: Boolean = false,
     onCheckUpdateClick: () -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
     onDismissUpdateDialog: () -> Unit = {},
     onStartUpdateDownload: () -> Unit = {},
     onToggleCardSound: (Boolean) -> Unit = {},
     onToggleBackgroundMonitor: (Boolean) -> Unit = {},
+    onToggleAutoApprove: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var inspectingAccountId by remember { mutableStateOf<String?>(null) }
@@ -224,12 +226,14 @@ fun AccountSwitcherScreen(
                         updateStatusMessage = updateStatusMessage,
                         cardSoundEnabled = cardSoundEnabled,
                         backgroundMonitorEnabled = backgroundMonitorEnabled,
+                        autoApproveEnabled = autoApproveEnabled,
                         warmCount = warmAccountIds.size,
                         profileStorageBytes = telemetry.profileStorageBytes,
                         onCheckUpdateClick = onCheckUpdateClick,
                         onOpenUpdateDialog = onOpenUpdateDialog,
                         onToggleCardSound = onToggleCardSound,
                         onToggleBackgroundMonitor = onToggleBackgroundMonitor,
+                        onToggleAutoApprove = onToggleAutoApprove,
                         onCloseAllWarmTabs = onCloseAllWarmTabs
                     )
                 }
@@ -1228,146 +1232,6 @@ private fun WalletAccountCard(
 }
 
 @Composable
-private fun AccountDetailsPanel(
-    account: MuseAccount,
-    isWarmInRam: Boolean,
-    onEnterAccount: () -> Unit,
-    onEditAvatar: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val weeklyRemaining = account.usageQuota?.weeklyUsedPercent?.let { used ->
-        "Sisa ${(100 - used).coerceIn(0, 100)}%"
-    } ?: "Belum sync"
-    val additionalUsedPercent = account.usageQuota?.additionalUsedPercent
-    val extraQuota = account.usageQuota?.additionalLeftText?.takeIf { it.isNotBlank() }
-        ?: additionalUsedPercent?.let { "Sisa ${(100 - it).coerceIn(0, 100)}%" }
-        ?: "—"
-    val activity = when {
-        account.unreadCount > 0 -> "${account.unreadCount} pesan baru"
-        account.pendingApprovalsCount > 0 -> "${account.pendingApprovalsCount} perlu ditinjau"
-        else -> "${account.openCount}x dibuka"
-    }
-    val status = when {
-        account.sessionExpired -> "Sesi berakhir · masuk ulang diperlukan"
-        isWarmInRam -> "Sesi aktif di latar belakang"
-        account.status == AccountStatus.ACTIVE -> "Siap dibuka di Muse.ai"
-        else -> "Standby · belum aktif"
-    }
-
-    EditorialCard(
-        modifier = modifier,
-        shape = RoundedCornerShape(22.dp),
-        containerColor = MuseColors.SurfaceWhite,
-        borderColor = MuseColors.BorderSubtle,
-        shadowElevation = 2.dp
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AccountAvatar(
-                    account = account,
-                    size = 48.dp,
-                    showLiveDot = isWarmInRam,
-                    modifier = Modifier.clickable(onClick = onEditAvatar)
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = account.label,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MuseColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = account.detectedName?.takeIf { it.isNotBlank() } ?: account.lastOpenedText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MuseColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = status,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (account.sessionExpired) MuseColors.StatusDangerText else MuseColors.StatusLiveText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Surface(
-                    onClick = onEnterAccount,
-                    shape = CircleShape,
-                    color = MuseColors.Accent
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Masuk",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = Color.White
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.NorthEast,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MuseColors.BorderSubtle)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AccountDetailCell("Weekly", weeklyRemaining, Modifier.weight(1f))
-                AccountDetailCell("Additional", extraQuota, Modifier.weight(1f))
-                AccountDetailCell("Aktivitas", activity, Modifier.weight(1f))
-            }
-        }
-    }
-}
-
-@Composable
-private fun AccountDetailCell(label: String, value: String, modifier: Modifier = Modifier) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(MuseColors.SurfaceSoft)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MuseColors.TextMuted,
-            maxLines = 1
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            color = MuseColors.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-@Composable
 private fun CompactMiniAccountTile(
     account: MuseAccount,
     isFrontCard: Boolean,
@@ -1547,6 +1411,9 @@ private fun AccountTokenPopupDialog(
                     }
                     if (account.pendingApprovalsCount > 0) {
                         CompactPillTag("${account.pendingApprovalsCount} approval", MuseColors.AccentSoft, MuseColors.AccentText)
+                    }
+                    if (account.autoApprovedCount > 0) {
+                        CompactPillTag("Auto-approve ${account.autoApprovedCount}", MuseColors.SurfaceSoft, MuseColors.TextSecondary)
                     }
                     if (account.sessionExpired) {
                         CompactPillTag("Sesi Kedaluwarsa", MuseColors.StatusDangerBg, MuseColors.StatusDangerText)

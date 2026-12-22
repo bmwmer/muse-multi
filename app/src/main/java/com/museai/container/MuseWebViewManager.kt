@@ -49,6 +49,7 @@ class MuseWebViewManager {
     private val sessionStatusCallbacks = mutableMapOf<String, (String?, String?, Boolean) -> Unit>()
     private val incomingMessageCallbacks = mutableMapOf<String, (String) -> Unit>()
     private val approvalsCallbacks = mutableMapOf<String, (Int) -> Unit>()
+    private val autoApprovedCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val scheduledTasksCallbacks = mutableMapOf<String, (List<String>) -> Unit>()
 
     fun setAccountEventCallbacks(
@@ -57,13 +58,63 @@ class MuseWebViewManager {
         onSessionStatus: (vmState: String?, vmName: String?, expired: Boolean) -> Unit,
         onIncomingMessage: (String) -> Unit,
         onApprovalsUpdated: (Int) -> Unit,
-        onScheduledTasksUpdated: (List<String>) -> Unit
+        onScheduledTasksUpdated: (List<String>) -> Unit,
+        onAutoApproved: (Int) -> Unit = {}
     ) {
         identityCallbacks[accountId] = onIdentityDetected
         sessionStatusCallbacks[accountId] = onSessionStatus
         incomingMessageCallbacks[accountId] = onIncomingMessage
         approvalsCallbacks[accountId] = onApprovalsUpdated
         scheduledTasksCallbacks[accountId] = onScheduledTasksUpdated
+        autoApprovedCallbacks[accountId] = onAutoApproved
+    }
+
+    @Volatile
+    var autoApproveEnabled: Boolean = false
+        private set
+
+    fun setAutoApproveEnabled(enabled: Boolean) {
+        autoApproveEnabled = enabled
+        if (enabled) {
+            startAutoApproveTicker()
+        } else {
+            stopAutoApproveTicker()
+        }
+        val flagJs = "window.__museAutoApprove = $enabled; " +
+            "if (window.__museAutoApproveScan) window.__museAutoApproveScan();"
+        cachedWebViews.values.toList().forEach { webView ->
+            webView.post {
+                runCatching { webView.evaluateJavascript(flagJs, null) }
+            }
+        }
+    }
+
+    // Paused WebViews freeze their own timers/MutationObservers, so while auto-approve
+    // is on, Kotlin periodically pokes each warm WebView to run a scan from the outside.
+    private val autoApproveTicker = object : Runnable {
+        override fun run() {
+            if (!autoApproveEnabled) return
+            cachedWebViews.values.toList().forEach { webView ->
+                webView.post {
+                    runCatching {
+                        webView.evaluateJavascript(
+                            "window.__museAutoApproveScan && window.__museAutoApproveScan();",
+                            null
+                        )
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, AUTO_APPROVE_TICK_MS)
+        }
+    }
+
+    private fun startAutoApproveTicker() {
+        mainHandler.removeCallbacks(autoApproveTicker)
+        mainHandler.postDelayed(autoApproveTicker, AUTO_APPROVE_TICK_MS)
+    }
+
+    private fun stopAutoApproveTicker() {
+        mainHandler.removeCallbacks(autoApproveTicker)
     }
 
     fun triggerWebAction(accountId: String, testId: String): Boolean {
@@ -88,7 +139,16 @@ class MuseWebViewManager {
         get() = cachedWebViews.size
 
     fun accountsWithCookies(accountIds: List<String>): Set<String> {
-        if (!isMultiProfileSupported) return emptySet()
+        if (!isMultiProfileSupported) {
+            // Tanpa MultiProfile semua akun berbagi satu cookie jar WebView.
+            // hasCookies() akan true karena cookie situs lain mana pun, jadi
+            // cek cookie muse.ai secara spesifik. Semua akun mewakili sesi yang
+            // sama di jar tunggal itu, jadi semuanya dianggap siap.
+            val museCookie = runCatching {
+                CookieManager.getInstance().getCookie("https://muse.ai")
+            }.getOrNull()
+            return if (!museCookie.isNullOrBlank()) accountIds.toSet() else emptySet()
+        }
         val store = ProfileStore.getInstance()
         return buildSet {
             accountIds.forEach { id ->
@@ -212,7 +272,9 @@ class MuseWebViewManager {
                     super.onPageFinished(view, url)
                     if (view != null && url?.contains("muse.ai", ignoreCase = true) == true) {
                         saveLastMuseUrl(context, account.id, url)
+                        view.evaluateJavascript("window.__museAutoApprove = ${autoApproveEnabled};", null)
                         view.evaluateJavascript(USAGE_OBSERVER_JS, null)
+                        view.evaluateJavascript(NET_TAP_JS, null)
                     }
                 }
 
@@ -543,6 +605,8 @@ class MuseWebViewManager {
     }
 
     fun pauseOtherWebViews(exceptId: String? = null) {
+        // Auto-approve needs live JS timers/observers in warm background accounts.
+        if (autoApproveEnabled) return
         cachedWebViews.forEach { (id, webView) ->
             if (id != exceptId) {
                 runCatching { webView.onPause() }
@@ -551,6 +615,7 @@ class MuseWebViewManager {
     }
 
     fun pauseAllWebViews(exceptIds: Set<String> = emptySet()) {
+        if (autoApproveEnabled) return
         cachedWebViews.forEach { (id, webView) ->
             if (id !in exceptIds) {
                 runCatching { webView.onPause() }
@@ -566,6 +631,10 @@ class MuseWebViewManager {
                 webView.onResume()
                 nudgeWebViewPaint(webView)
                 webView.evaluateJavascript("window.dispatchEvent(new Event('focus'));", null)
+                webView.evaluateJavascript(
+                    "window.__museAutoApproveScan && window.__museAutoApproveScan();",
+                    null
+                )
             }
         }
     }
@@ -583,6 +652,10 @@ class MuseWebViewManager {
             runCatching {
                 webView.resumeTimers()
                 webView.onResume()
+                webView.evaluateJavascript(
+                    "window.__museAutoApproveScan && window.__museAutoApproveScan();",
+                    null
+                )
             }
         }
     }
@@ -664,9 +737,18 @@ class MuseWebViewManager {
         }
     }
 
+    /**
+     * Akun yang sedang dipakai dispatch (Grup): WebView-nya tidak boleh
+     * di-evict, karena pending evaluateJavascript bisa tidak pernah
+     * kembali dan turn berhenti tanpa status/error.
+     */
+    var isAccountBusy: (String) -> Boolean = { false }
+
     private fun evictOldestWarmIfNeeded(exceptId: String) {
         while (cachedWebViews.size >= MAX_WARM_WEBVIEWS) {
-            val victim = cachedWebViews.keys.firstOrNull { it != exceptId } ?: break
+            val victim = cachedWebViews.keys.firstOrNull {
+                it != exceptId && !isAccountBusy(it)
+            } ?: break
             destroyWebView(victim, clearCache = false)
         }
     }
@@ -687,6 +769,7 @@ class MuseWebViewManager {
         usageCallbacks.remove(profileId)
         syncFailedCallbacks.remove(profileId)
         rendererGoneCallbacks.remove(profileId)
+        autoApprovedCallbacks.remove(profileId)
         val webView = cachedWebViews.remove(profileId) ?: return
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
@@ -843,6 +926,14 @@ class MuseWebViewManager {
         }
 
         @JavascriptInterface
+        fun onAutoApproved(count: Int) {
+            val clean = count.coerceAtLeast(0)
+            if (clean > 0) {
+                postToWebView { autoApprovedCallbacks[accountId]?.invoke(clean) }
+            }
+        }
+
+        @JavascriptInterface
         fun onScheduledTasksUpdated(tasksJson: String) {
             val list = runCatching {
                 val arr = org.json.JSONArray(tasksJson)
@@ -863,6 +954,7 @@ class MuseWebViewManager {
 
     companion object {
         private const val MAX_WARM_WEBVIEWS = 6
+        private const val AUTO_APPROVE_TICK_MS = 20_000L
         private const val PREFS_LAST_URLS = "muse_last_urls"
 
         fun resolveInitialUrl(context: Context, account: MuseAccount): String {
@@ -876,6 +968,45 @@ class MuseWebViewManager {
                 account.targetUrl
             }
         }
+        // Pencegat jaringan untuk mempelajari endpoint approval muse.ai dari request nyata.
+        private val NET_TAP_JS = """
+            (function() {
+              if (window.__museNetTapInstalled) return;
+              window.__museNetTapInstalled = true;
+              function report(kind, url, method, body) {
+                try {
+                  if (!/approv|mcp|tool|permission/i.test(String(url))) return;
+                  console.log('[MuseNetTap] ' + kind + ' ' + method + ' ' + url +
+                    ' body=' + String(body || '').slice(0, 600));
+                } catch (e) {}
+              }
+              var origFetch = window.fetch;
+              if (origFetch) {
+                window.fetch = function(input, init) {
+                  try {
+                    var url = typeof input === 'string' ? input : ((input && input.url) || '');
+                    var method = (init && init.method) || (input && input.method) || 'GET';
+                    var body = init && init.body ? (typeof init.body === 'string' ? init.body : '[binary]') : '';
+                    report('fetch', url, method, body);
+                  } catch (e) {}
+                  return origFetch.apply(this, arguments);
+                };
+              }
+              var origOpen = XMLHttpRequest.prototype.open;
+              var origSend = XMLHttpRequest.prototype.send;
+              XMLHttpRequest.prototype.open = function(method, url) {
+                this.__museTap = { method: method, url: url };
+                return origOpen.apply(this, arguments);
+              };
+              XMLHttpRequest.prototype.send = function(body) {
+                try {
+                  if (this.__museTap) report('xhr', this.__museTap.url, this.__museTap.method, typeof body === 'string' ? body : '[binary]');
+                } catch (e) {}
+                return origSend.apply(this, arguments);
+              };
+            })();
+        """.trimIndent()
+
         private val USAGE_OBSERVER_JS = """
             (function() {
               if (!location.hostname || location.hostname.indexOf('muse.ai') === -1) return;
@@ -954,6 +1085,9 @@ class MuseWebViewManager {
                   try {
                     if (window.MuseContainerBridge && window.MuseContainerBridge.onUrlChanged) {
                       window.MuseContainerBridge.onUrlChanged(String(location.href || ''));
+                    }
+                    if (window.__museAutoApproveScan) {
+                      setTimeout(function() { window.__museAutoApproveScan(); }, 900);
                     }
                   } catch (e) {}
                 };
@@ -1280,6 +1414,7 @@ class MuseWebViewManager {
                 window.__museReplyDebounce = null;
                 window.__museLastIdentity = '';
                 window.__museLastApprovals = -1;
+                window.__museAutoApprove = window.__museAutoApprove || false;
                 window.__museLastTasksJson = '';
 
                 function queryAssistantNodes() {
@@ -1424,17 +1559,144 @@ class MuseWebViewManager {
                   } catch (e) {}
                 }
 
+                function autoApproveScan() {
+                  if (!window.__museAutoApprove) return;
+                  try {
+                    var negRe = /\b(deny|reject|cancel|decline|block|revoke|tolak|batal)\b/i;
+                    var posRe = /\b(approve|allow|accept|izinkan|setujui)\b/i;
+                    var exactSet = { 'approve': 1, 'allow': 1, 'accept': 1, 'approve all': 1, 'allow all': 1, 'accept all': 1, 'izinkan': 1, 'setujui': 1 };
+                    var clicked = 0;
+                    var MAX_CLICKS_PER_SCAN = 5;
+
+                    function labelOf(el) {
+                      var label = String(el.getAttribute('aria-label') || el.title || '').trim();
+                      if (!label && el.querySelector) {
+                        var srOnly = el.querySelector('.sr-only, [class*="sr-only"]');
+                        if (srOnly) label = String(srOnly.textContent || '').trim();
+                      }
+                      if (!label && el.querySelector) {
+                        var svgTitle = el.querySelector('svg title');
+                        if (svgTitle) label = String(svgTitle.textContent || '').trim();
+                      }
+                      if (!label) {
+                        var tid = el.getAttribute('data-testid') || '';
+                        if (tid) label = String(tid).replace(/[-_]+/g, ' ').trim();
+                      }
+                      if (!label) {
+                        label = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                      }
+                      return label.replace(/\s+/g, ' ').trim();
+                    }
+
+                    function clickable(el, key, allowZeroRect) {
+                      if (!el || el.disabled) return false;
+                      if (el.getAttribute('aria-disabled') === 'true') return false;
+                      if (!allowZeroRect) {
+                        var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                        if (r && (r.width === 0 || r.height === 0)) return false;
+                      }
+                      var now = Date.now();
+                      if (el.__museAutoClickedKey === key && el.__museAutoClickedAt && now - el.__museAutoClickedAt < 3000) return false;
+                      return true;
+                    }
+
+                    function ancestorHasApproval(el) {
+                      var node = el.parentElement;
+                      for (var depth = 0; depth < 5 && node; depth++) {
+                        var t = node.innerText || node.textContent || '';
+                        if (/approv/i.test(t)) return true;
+                        node = node.parentElement;
+                      }
+                      return false;
+                    }
+
+                    function scanScope(scope, mode, allowZeroRect) {
+                      var btns = scope.querySelectorAll('button, [role="button"]');
+                      for (var i = 0; i < btns.length; i++) {
+                        if (clicked >= MAX_CLICKS_PER_SCAN) return;
+                        var el = btns[i];
+                        var label = labelOf(el);
+                        if (!label || negRe.test(label)) continue;
+                        var ok;
+                        if (mode === 'exact') ok = !!exactSet[label.toLowerCase()];
+                        else if (mode === 'ancestor') ok = posRe.test(label) && ancestorHasApproval(el);
+                        else if (mode === 'dialog') ok = /^(approve|allow|accept|confirm|proceed|continue|run|yes|izinkan|setujui)\b/i.test(label);
+                        else ok = posRe.test(label);
+                        if (!ok) continue;
+                        var ptxt = el.parentElement ? String(el.parentElement.innerText || el.parentElement.textContent || '').slice(0, 80) : '';
+                        var clickKey = label.toLowerCase() + '|' + ptxt;
+                        if (!clickable(el, clickKey, allowZeroRect)) continue;
+                        el.__museAutoClickedKey = clickKey;
+                        el.__museAutoClickedAt = Date.now();
+                        el.click();
+                        clicked++;
+                      }
+                    }
+
+                    var panel = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"]');
+                    var panelText = panel ? (panel.innerText || panel.textContent || '') : '';
+                    var panelPending = (window.__museLastApprovals || 0) > 0 || /approv/i.test(panelText);
+                    var clickedBeforePanel = clicked;
+                    if (panel && panelPending) scanScope(panel, 'panel', true);
+                    if (document.body) {
+                      scanScope(document.body, 'ancestor', false);
+                      scanScope(document.body, 'exact', false);
+                      var dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+                      for (var d = 0; d < dialogs.length; d++) {
+                        var dlgText = dialogs[d].innerText || dialogs[d].textContent || '';
+                        if (!/approv|permission|perizinan|persetujuan|proceed|confirm|command|run anyway/i.test(dlgText)) continue;
+                        scanScope(dialogs[d], 'dialog', false);
+                      }
+                    }
+                    if (panel && panelPending && clicked === clickedBeforePanel) {
+                      // Kartu approval bisa tertutup (expand-then-approve): buka satu, lalu scan ulang.
+                      var rows = panel.querySelectorAll('button, [role="button"]');
+                      for (var rIdx = 0; rIdx < rows.length; rIdx++) {
+                        var row = rows[rIdx];
+                        if (row.getAttribute('aria-expanded') !== 'false') continue;
+                        var rowLabel = labelOf(row);
+                        if (!/detail|show more|expand|lihat/i.test(rowLabel)) continue;
+                        var rowKey = rowLabel.toLowerCase();
+                        if (row.__museAutoClickedKey === rowKey && row.__museAutoClickedAt && Date.now() - row.__museAutoClickedAt < 3000) continue;
+                        row.__museAutoClickedKey = rowKey;
+                        row.__museAutoClickedAt = Date.now();
+                        row.click();
+                        setTimeout(function() { autoApproveScan(); }, 600);
+                        break;
+                      }
+                    }
+
+                    if (clicked > 0) {
+                      window.__museAutoClickBuffer = (window.__museAutoClickBuffer || 0) + clicked;
+                      if (window.__museAutoReportTimer) clearTimeout(window.__museAutoReportTimer);
+                      window.__museAutoReportTimer = setTimeout(function() {
+                        var total = window.__museAutoClickBuffer || 0;
+                        window.__museAutoClickBuffer = 0;
+                        if (total > 0 && window.MuseContainerBridge && window.MuseContainerBridge.onAutoApproved) {
+                          window.MuseContainerBridge.onAutoApproved(total);
+                        }
+                      }, 1200);
+                      // Approval berurutan muncul satu per satu: jadwalkan scan lanjutan.
+                      setTimeout(function() { autoApproveScan(); }, 900);
+                    }
+                  } catch (e) {}
+                }
+                window.__museAutoApproveScan = autoApproveScan;
+
                 function detectPanelState() {
                   try {
                     var panel = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"]');
                     if (!panel) return;
-                    var text = panel.innerText || '';
+                    var text = panel.innerText || panel.textContent || '';
                     var apprMatch = text.match(/Approvals?\s*\(?(\d+)\)?/i);
                     var apprCount = apprMatch ? parseInt(apprMatch[1], 10) : 0;
-                    if (apprCount !== window.__museLastApprovals && window.MuseContainerBridge && window.MuseContainerBridge.onApprovalsUpdated) {
+                    if (apprCount !== window.__museLastApprovals) {
                       window.__museLastApprovals = apprCount;
-                      window.MuseContainerBridge.onApprovalsUpdated(apprCount);
+                      if (window.MuseContainerBridge && window.MuseContainerBridge.onApprovalsUpdated) {
+                        window.MuseContainerBridge.onApprovalsUpdated(apprCount);
+                      }
                     }
+                    autoApproveScan();
                     var tasks = [];
                     var headings = panel.querySelectorAll('h3');
                     for (var i = 0; i < headings.length; i++) {
@@ -1528,9 +1790,10 @@ class MuseWebViewManager {
                   extTimer = setTimeout(function() {
                     detectIdentity();
                     detectPanelState();
+                    autoApproveScan();
                     detectIncomingAssistant();
                     checkBackgroundBodyDelta();
-                  }, 600);
+                  }, 1500);
                 });
                 if (document.body) {
                   extObserver.observe(document.body, { childList: true, subtree: true, characterData: true });

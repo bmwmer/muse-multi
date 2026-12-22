@@ -56,9 +56,11 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Mic
@@ -74,12 +76,14 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -119,6 +123,7 @@ import com.museai.container.PendingGroupAttachment
 import com.museai.container.RoomMember
 import com.museai.container.SpaceConfig
 import com.museai.container.SpaceMessage
+import com.museai.container.SpaceRoom
 import com.museai.container.formatAttachmentSize
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -135,6 +140,8 @@ internal fun GroupRoomPage(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var localError by remember { mutableStateOf<String?>(null) }
+    var showSpaceConfig by remember { mutableStateOf(false) }
+    var showAgentGuide by remember { mutableStateOf(false) }
     var draftFieldValue by remember { mutableStateOf(TextFieldValue(room.draft)) }
     val listState = rememberLazyListState()
     val composerFocusRequester = remember { FocusRequester() }
@@ -157,6 +164,22 @@ internal fun GroupRoomPage(
                 localError = warning
             } else {
                 localError = null
+            }
+        }
+    }
+
+    val exportHistoryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(room.exportHistoryMarkdown().toByteArray(Charsets.UTF_8))
+                } ?: error("Tidak bisa menulis berkas")
+            }.onSuccess {
+                Toast.makeText(context, "Riwayat room diekspor", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context, "Gagal mengekspor: ${it.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -363,6 +386,62 @@ internal fun GroupRoomPage(
         }
     }
 
+    if (showSpaceConfig) {
+        SpaceConfigSheet(
+            currentConfig = room.config,
+            isTesting = room.isTestingConnection,
+            statusMessage = room.connectionStatus,
+            rooms = room.spaceRooms,
+            onSelectRoom = { name ->
+                room.selectSpaceRoom(name) { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onDeleteRoom = { name -> room.deleteSpaceRoom(name) },
+            onExportBackup = { room.exportSpaceBackup() },
+            onImportBackup = { text ->
+                val restored = room.importSpaceBackup(text)
+                Toast.makeText(context, "$restored room dipulihkan", Toast.LENGTH_LONG).show()
+                restored
+            },
+            onDismiss = { showSpaceConfig = false },
+            onSaveAndTest = { newConfig ->
+                room.updateConfig(newConfig) { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onCreateNewPrivateRoom = {
+                room.createNewPrivateRoom { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        )
+    }
+
+    fun copySpaceInvitePrompt(member: RoomMember) {
+        val prompt = room.agentPromptFor(member)
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Instruksi Muse Space", prompt))
+        Toast.makeText(
+            context,
+            "Instruksi ${member.account.label} disalin — tempel ke chat akun itu",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    if (showAgentGuide) {
+        SpaceAgentGuideSheet(
+            room = room,
+            onDismiss = { showAgentGuide = false },
+            onCopyPrompt = { member -> copySpaceInvitePrompt(member) },
+            onCopyAndOpen = { member ->
+                copySpaceInvitePrompt(member)
+                showAgentGuide = false
+                onOpenAccount(member.account)
+            }
+        )
+    }
+
     LaunchedEffect(room.messages.size) {
         if (room.messages.isNotEmpty()) {
             listState.animateScrollToItem(room.messages.lastIndex)
@@ -419,6 +498,38 @@ internal fun GroupRoomPage(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Surface(
+                    onClick = { showAgentGuide = true },
+                    shape = CircleShape,
+                    color = MuseColors.SurfaceWhite,
+                    border = BorderStroke(1.dp, MuseColors.BorderSubtle)
+                ) {
+                    Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.PersonAdd,
+                            contentDescription = "Undang akun ke Space",
+                            tint = MuseColors.TextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = { showSpaceConfig = true },
+                    shape = CircleShape,
+                    color = MuseColors.SurfaceWhite,
+                    border = BorderStroke(1.dp, MuseColors.BorderSubtle)
+                ) {
+                    Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Pengaturan Space",
+                            tint = MuseColors.TextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
                 if (room.config.isConfigured) {
                     Surface(
                         onClick = { room.refreshNow() },
@@ -438,6 +549,22 @@ internal fun GroupRoomPage(
                 }
 
                 if (room.messages.isNotEmpty()) {
+                    Surface(
+                        onClick = { exportHistoryLauncher.launch("muse-space-${room.config.normalizedRoom}.md") },
+                        shape = CircleShape,
+                        color = MuseColors.SurfaceWhite,
+                        border = BorderStroke(1.dp, MuseColors.BorderSubtle)
+                    ) {
+                        Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.InsertDriveFile,
+                                contentDescription = "Ekspor riwayat room",
+                                tint = MuseColors.TextPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
                     Surface(
                         onClick = { room.clearHistory() },
                         shape = CircleShape,
@@ -505,7 +632,7 @@ internal fun GroupRoomPage(
                                     color = MuseColors.TextPrimary
                                 )
                                 Text(
-                                    text = "1. Deploy folder cloudflare-space/ ke Cloudflare Workers (gratis).\n2. Masukkan URL Worker di pengaturan di bawah.\n3. Tekan tombol Undang untuk menyalin instruksi ke tiap akun Muse.",
+                                    text = "1. Deploy folder cloudflare-space/ ke Cloudflare Workers (gratis).\n2. Masukkan URL Worker dengan tombol Atur URL Worker di bawah.\n3. Tekan tombol Undang untuk menyalin instruksi ke tiap akun Muse.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MuseColors.TextSecondary
                                 )
@@ -513,7 +640,12 @@ internal fun GroupRoomPage(
                         }
 
                         Button(
-                            onClick = { room.refreshNow() },
+                            onClick = {
+                                room.reconnectSpace { _, msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            enabled = !room.isTestingConnection,
                             shape = CircleShape,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MuseColors.Accent,
@@ -523,7 +655,40 @@ internal fun GroupRoomPage(
                                 .fillMaxWidth()
                                 .height(48.dp)
                         ) {
-                            Text("Hubungkan Ulang Space", style = MaterialTheme.typography.labelLarge)
+                            if (room.isTestingConnection) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(
+                                text = if (room.isTestingConnection) "Menghubungkan..." else "Hubungkan Ulang Space",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+
+                        room.connectionStatus?.let { status ->
+                            Text(
+                                text = status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MuseColors.TextSecondary
+                            )
+                        }
+
+                        Button(
+                            onClick = { showSpaceConfig = true },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MuseColors.SurfaceSoft,
+                                contentColor = MuseColors.TextPrimary
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Text("Atur URL Worker", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 }
@@ -1582,6 +1747,11 @@ private fun SpaceConfigSheet(
     currentConfig: SpaceConfig,
     isTesting: Boolean,
     statusMessage: String?,
+    rooms: List<SpaceRoom>,
+    onSelectRoom: (String) -> Unit,
+    onDeleteRoom: (String) -> Unit,
+    onExportBackup: () -> String,
+    onImportBackup: (String) -> Int,
     onDismiss: () -> Unit,
     onSaveAndTest: (SpaceConfig) -> Unit,
     onCreateNewPrivateRoom: () -> Unit
@@ -1591,6 +1761,30 @@ private fun SpaceConfigSheet(
     var roomName by remember(currentConfig) { mutableStateOf(currentConfig.roomName) }
     var token by remember(currentConfig) { mutableStateOf(currentConfig.token) }
     var displayName by remember(currentConfig) { mutableStateOf(currentConfig.displayName) }
+    val context = LocalContext.current
+    var backupStatus by remember { mutableStateOf<String?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        backupStatus = runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(onExportBackup().toByteArray(Charsets.UTF_8))
+            } ?: error("Tidak bisa menulis berkas")
+            "Backup Space berhasil diekspor"
+        }.getOrElse { "Gagal mengekspor: ${it.message}" }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        backupStatus = runCatching {
+            val text = context.contentResolver.openInputStream(uri)
+                ?.bufferedReader()?.use { it.readText() }
+                ?: error("Tidak bisa membaca berkas")
+            "${onImportBackup(text)} room dipulihkan dari backup"
+        }.getOrElse { it.message ?: "Backup tidak valid" }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1667,9 +1861,73 @@ private fun SpaceConfigSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            if (!statusMessage.isNullOrBlank()) {
+            if (rooms.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Room tersimpan",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MuseColors.TextSecondary
+                    )
+                    rooms.take(6).forEach { room ->
+                        val isActive = room.name == currentConfig.roomName
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isActive) MuseColors.SurfaceSoft else Color.Transparent)
+                                .clickable { onSelectRoom(room.name) }
+                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = room.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MuseColors.TextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isActive) {
+                                Text(
+                                    text = "aktif",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MuseColors.Accent
+                                )
+                            }
+                            IconButton(
+                                onClick = { onDeleteRoom(room.name) },
+                                enabled = rooms.size > 1
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Hapus room ${room.name}",
+                                    tint = MuseColors.TextMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                TextButton(
+                    onClick = { exportLauncher.launch("muse-space-backup.json") },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Ekspor Backup", style = MaterialTheme.typography.labelLarge)
+                }
+                TextButton(
+                    onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Impor Backup", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+
+            (backupStatus ?: statusMessage)?.takeIf { it.isNotBlank() }?.let { msg ->
                 Text(
-                    text = statusMessage,
+                    text = msg,
                     style = MaterialTheme.typography.bodySmall,
                     color = MuseColors.TextSecondary
                 )

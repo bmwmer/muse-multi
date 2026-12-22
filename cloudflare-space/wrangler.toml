@@ -1,0 +1,13 @@
+name = "muse-space"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Workers AI (Whisper) untuk POST /api/transcribe. Hapus blok ini bila tidak butuh transkrip suara.
+[ai]
+binding = "AI"
+
+# KV untuk token hash room, urutan pesan, dan isi pesan.
+# Buat dengan: npx wrangler kv namespace create SPACE_KV  -> salin id ke bawah.
+[[kv_namespaces]]
+binding = "SPACE_KV"
+id = "f002fa42430c4ca4af58b406a5ba5d91"

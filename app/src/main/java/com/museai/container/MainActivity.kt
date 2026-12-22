@@ -122,6 +122,7 @@ class MainActivity : ComponentActivity() {
     private var downloadedApkFile by mutableStateOf<File?>(null)
     private var cardSoundEnabled by mutableStateOf(true)
     private var backgroundMonitorEnabled by mutableStateOf(true)
+    private var autoApproveEnabled by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -150,11 +151,18 @@ class MainActivity : ComponentActivity() {
         )
         accounts = accountRepository.loadAccounts()
         dailyActivity = accountRepository.loadRecentDailyActivity()
+        // Dispatch Grup memakai WebView akun secara langsung; jangan
+        // pernah evict WebView yang sedang dipakai (JS-nya bisa menggantung).
+        webViewManager.isAccountBusy = { id ->
+            groupRoom.isDispatchingAccount(id)
+        }
         installedVersion = GitHubUpdateManager.getInstalledVersionName(this)
         val appPrefs = getSharedPreferences("muse_app_prefs", MODE_PRIVATE)
         cardSoundEnabled = appPrefs.getBoolean("card_sound_enabled", true)
         backgroundMonitorEnabled = appPrefs.getBoolean("bg_monitor_enabled", true)
+        autoApproveEnabled = appPrefs.getBoolean("auto_approve_enabled", false)
         CardSoundEffects.enabled = cardSoundEnabled
+        webViewManager.setAutoApproveEnabled(autoApproveEnabled)
         MuseNotificationHelper.ensureChannels(this)
         requestNotificationPermissionIfNeeded()
         handleNotificationIntent(intent)
@@ -187,6 +195,12 @@ class MainActivity : ComponentActivity() {
                                 refreshTelemetry(probeNetwork = false, checkCookies = false)
                             }
                         }
+                    }
+                }
+
+                LaunchedEffect(autoApproveEnabled, cookieAccountIds) {
+                    if (autoApproveEnabled && cookieAccountIds.isNotEmpty()) {
+                        warmAutoApproveAccounts()
                     }
                 }
 
@@ -294,6 +308,7 @@ class MainActivity : ComponentActivity() {
                         hasDownloadedApk = downloadedApkFile?.exists() == true,
                         cardSoundEnabled = cardSoundEnabled,
                         backgroundMonitorEnabled = backgroundMonitorEnabled,
+                        autoApproveEnabled = autoApproveEnabled,
                         onCheckUpdateClick = { checkForAppUpdate(manual = true) },
                         onOpenUpdateDialog = { showUpdateDialog = true },
                         onDismissUpdateDialog = {
@@ -314,6 +329,18 @@ class MainActivity : ComponentActivity() {
                                 webViewManager.pauseOtherWebViews(exceptId = activeAccountId)
                             } else {
                                 webViewManager.resumeAllWarmWebViews()
+                            }
+                        },
+                        onToggleAutoApprove = { enabled ->
+                            autoApproveEnabled = enabled
+                            getSharedPreferences("muse_app_prefs", MODE_PRIVATE)
+                                .edit().putBoolean("auto_approve_enabled", enabled).apply()
+                            webViewManager.setAutoApproveEnabled(enabled)
+                            if (enabled) {
+                                accounts.forEach { acc ->
+                                    MuseNotificationHelper.cancelApprovalAlert(this@MainActivity, acc.id)
+                                }
+                                approvalNotifyCounts.clear()
                             }
                         }
                     )
@@ -357,7 +384,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onApprovalsUpdated = { count ->
                                     updateAccountField(account.id) { it.copy(pendingApprovalsCount = count) }
+                                    handleApprovalsNotify(account, count)
                                 },
+                                onAutoApproved = { count -> handleAutoApproved(account, count) },
                                 onScheduledTasksUpdated = { tasks ->
                                     updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
                                 }
@@ -436,7 +465,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         flushActiveSessionDuration()
-        webViewManager.flushAllCookies()
+        // Flush cookie menyentuh disk per profil; jangan di main thread.
+        lifecycleScope.launch(Dispatchers.IO) { webViewManager.flushAllCookies() }
         // Keep active Muse Space dispatch WebViews running across brief minimizes
         webViewManager.pauseAllWebViews(exceptIds = groupRoom.activeDispatchAccountIds)
         super.onPause()
@@ -456,6 +486,23 @@ class MainActivity : ComponentActivity() {
             toWarm.forEach {
                 groupRoom.markUnreadSuppressed(it.account.id, 4_000L)
                 webViewManager.resetUnreadBaseline(it.account.id)
+            }
+            warmAccountIds = webViewManager.warmAccountIds
+        }
+    }
+
+    // Auto-approve hanya memindai WebView yang masih hangat; saat fitur aktif,
+    // hangatkan semua akun ber-cookie di latar belakang agar kartu tak perlu dibuka.
+    // Diberi jeda antar akun: membuat/menyiapkan WebView berjajar dalam satu blok
+    // main thread adalah salah satu pemicu ANR yang terukur.
+    private fun warmAutoApproveAccounts() {
+        lifecycleScope.launch {
+            val targets = accounts.filter { it.id in cookieAccountIds }.take(6)
+            targets.forEach { account ->
+                prepareAccountWebViewForSpace(account)
+                groupRoom.markUnreadSuppressed(account.id, 4_000L)
+                webViewManager.resetUnreadBaseline(account.id)
+                delay(300L)
             }
             warmAccountIds = webViewManager.warmAccountIds
         }
@@ -495,7 +542,9 @@ class MainActivity : ComponentActivity() {
             },
             onApprovalsUpdated = { count ->
                 updateAccountField(account.id) { it.copy(pendingApprovalsCount = count) }
+                handleApprovalsNotify(account, count)
             },
+            onAutoApproved = { count -> handleAutoApproved(account, count) },
             onScheduledTasksUpdated = { tasks ->
                 updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
             }
@@ -531,8 +580,12 @@ class MainActivity : ComponentActivity() {
     private fun refreshTelemetry(probeNetwork: Boolean, checkCookies: Boolean = true) {
         lifecycleScope.launch {
             warmAccountIds = webViewManager.warmAccountIds
+            val accountIds = accounts.map { it.id }
             val detectedCookies = if (checkCookies) {
-                webViewManager.accountsWithCookies(accounts.map { it.id }).also {
+                // hasCookies()/getCookie() menyentuh disk profil; jalankan di IO.
+                withContext(Dispatchers.IO) {
+                    webViewManager.accountsWithCookies(accountIds)
+                }.also {
                     cookieAccountIds = it
                 }
             } else {
@@ -540,7 +593,9 @@ class MainActivity : ComponentActivity() {
             }
             groupRoom.syncAccounts(accounts, detectedCookies)
             if (checkCookies) {
-                dailyActivity = accountRepository.loadRecentDailyActivity()
+                dailyActivity = withContext(Dispatchers.IO) {
+                    accountRepository.loadRecentDailyActivity()
+                }
             }
 
             val snapshot = withContext(Dispatchers.IO) {
@@ -907,6 +962,30 @@ class MainActivity : ComponentActivity() {
             }.onFailure { err ->
                 downloadError = err.localizedMessage ?: "Gagal mengunduh file APK"
             }
+        }
+    }
+
+    private val approvalNotifyCounts = mutableMapOf<String, Int>()
+
+    private fun handleApprovalsNotify(account: MuseAccount, count: Int) {
+        if (count <= 0) {
+            approvalNotifyCounts[account.id] = 0
+            MuseNotificationHelper.cancelApprovalAlert(this, account.id)
+            return
+        }
+        val previous = approvalNotifyCounts[account.id] ?: 0
+        approvalNotifyCounts[account.id] = count
+        if (count != previous && !autoApproveEnabled && activeAccountId != account.id) {
+            MuseNotificationHelper.showApprovalAlert(this, account.id, account.label, count)
+        }
+    }
+
+    private fun handleAutoApproved(account: MuseAccount, count: Int) {
+        updateAccountField(account.id) {
+            it.copy(
+                autoApprovedCount = it.autoApprovedCount + count,
+                lastAutoApprovedAtEpochMs = System.currentTimeMillis()
+            )
         }
     }
 

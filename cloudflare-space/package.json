@@ -1,0 +1,14 @@
+{
+  "name": "muse-space",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Backend Muse Space untuk Muse Multi (kompatibel CloudflareSpaceClient.kt)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -14,20 +14,11 @@ import androidx.core.content.ContextCompat
 
 object MuseNotificationHelper {
     const val EXTRA_ACCOUNT_ID = "extra_account_id"
-    private const val CHANNEL_MESSAGES = "muse_incoming_messages"
     private const val CHANNEL_APPROVALS = "muse_approvals"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-
-        val msgChannel = NotificationChannel(
-            CHANNEL_MESSAGES,
-            "Pesan Masuk Muse",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Notifikasi balasan atau pesan baru dari akun Muse AI"
-        }
 
         val approvalChannel = NotificationChannel(
             CHANNEL_APPROVALS,
@@ -37,37 +28,7 @@ object MuseNotificationHelper {
             description = "Notifikasi permintaan persetujuan (Approvals) yang menunggu tindakan"
         }
 
-        manager.createNotificationChannel(msgChannel)
         manager.createNotificationChannel(approvalChannel)
-    }
-
-    fun showIncomingMessage(
-        context: Context,
-        accountId: String,
-        accountLabel: String,
-        preview: String
-    ) {
-        if (!canPostNotifications(context)) return
-        ensureChannels(context)
-
-        val contentText = preview.trim().ifEmpty { "Ada pesan baru di akun $accountLabel" }
-        val pendingIntent = buildAccountPendingIntent(context, accountId, requestCodeOffset = 100)
-
-        val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
-            .setSmallIcon(R.drawable.ic_notif_muse)
-            .setContentTitle("$accountLabel • Pesan Baru")
-            .setContentText(contentText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setAutoCancel(true)
-            .setContentIntent(pendingIntent)
-            .build()
-
-        runCatching {
-            NotificationManagerCompat.from(context)
-                .notify(("msg_$accountId").hashCode(), notification)
-        }
     }
 
     fun showApprovalAlert(
@@ -95,6 +56,12 @@ object MuseNotificationHelper {
         runCatching {
             NotificationManagerCompat.from(context)
                 .notify(("appr_$accountId").hashCode(), notification)
+        }
+    }
+
+    fun cancelApprovalAlert(context: Context, accountId: String) {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(("appr_$accountId").hashCode())
         }
     }
 

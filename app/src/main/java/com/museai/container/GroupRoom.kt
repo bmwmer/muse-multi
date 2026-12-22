@@ -23,6 +23,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,6 +84,8 @@ internal class GroupRoom(
     private var pollingJob: Job? = null
     private val activeDispatchJobs = CopyOnWriteArrayList<Job>()
     private val accountMutexes = ConcurrentHashMap<String, Mutex>()
+    /** Satu siklus fetch+commit pesan pada satu waktu (cegah saling timpa). */
+    private val fetchMutex = Mutex()
     private val activeTurnCounts = ConcurrentHashMap<String, AtomicInteger>()
     private val statusByAccount = ConcurrentHashMap<String, String>()
     private val suppressUnreadUntilMs = ConcurrentHashMap<String, Long>()
@@ -113,8 +117,11 @@ internal class GroupRoom(
 
     fun updateConfig(newConfig: SpaceConfig, onResult: (Boolean, String) -> Unit = { _, _ -> }) {
         cancelDispatch()
+        // Status koneksi lama tidak berlaku untuk konfigurasi baru.
+        isConnected = false
         val saved = spaceClient.saveConfig(newConfig)
         config = saved
+        spaceRooms = spaceClient.listRooms()
         messages = emptyList()
         lastMessageId = 0L
         errorMessage = null
@@ -143,9 +150,70 @@ internal class GroupRoom(
         }
     }
 
+    fun reconnectSpace(onResult: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (isTestingConnection) {
+            onResult(false, connectionStatus ?: "Menguji koneksi Space...")
+            return
+        }
+        val saved = spaceClient.loadConfig()
+        config = saved
+        if (!saved.isConfigured) {
+            isConnected = false
+            val msg = "URL Cloudflare Worker belum diisi. Isi URL di Pengaturan Space, lalu coba lagi."
+            connectionStatus = msg
+            onResult(false, msg)
+            return
+        }
+        isTestingConnection = true
+        connectionStatus = "Menguji koneksi Space..."
+        scope.launch {
+            val res = spaceClient.testHealth(saved)
+            isTestingConnection = false
+            res.onSuccess { okMsg ->
+                isConnected = true
+                connectionStatus = okMsg
+                refreshNow()
+                onResult(true, okMsg)
+            }.onFailure { err ->
+                isConnected = false
+                val msg = err.localizedMessage ?: "Gagal terhubung ke Cloudflare Space"
+                connectionStatus = msg
+                onResult(false, msg)
+            }
+        }
+    }
+
     fun createNewPrivateRoom(onResult: (Boolean, String) -> Unit = { _, _ -> }) {
         val fresh = spaceClient.createFreshPrivateConfig(config.displayName)
         updateConfig(fresh, onResult)
+    }
+
+    /** Daftar room Space yang tersimpan; diperbarui setiap konfigurasi berubah. */
+    var spaceRooms by mutableStateOf(spaceClient.listRooms())
+        private set
+
+    fun selectSpaceRoom(name: String, onResult: (Boolean, String) -> Unit = { _, _ -> }) {
+        val selected = spaceClient.selectRoom(name)
+        if (selected == null) {
+            onResult(false, "Room $name tidak ditemukan")
+            return
+        }
+        updateConfig(selected, onResult)
+    }
+
+    fun deleteSpaceRoom(name: String) {
+        spaceClient.removeRoom(name)
+        config = spaceClient.loadConfig()
+        spaceRooms = spaceClient.listRooms()
+    }
+
+    fun exportSpaceBackup(): String = spaceClient.exportBackup()
+
+    fun importSpaceBackup(text: String): Int {
+        val restored = spaceClient.importBackup(text)
+        config = spaceClient.loadConfig()
+        spaceRooms = spaceClient.listRooms()
+        return restored
     }
 
     fun startPolling() {
@@ -177,35 +245,84 @@ internal class GroupRoom(
     fun refreshNow() {
         if (!config.isConfigured) return
         scope.launch {
-            lastMessageId = 0L
+            // initial=true membaca dari 0 dan mengganti daftar pesan; tidak
+            // perlu me-reset lastMessageId di luar mutex fetch.
             fetchIncremental(initial = true)
         }
     }
 
+    /**
+     * Satu siklus fetch+commit sekaligus: polling dan refresh tidak boleh
+     * saling menimpa `messages`/`lastMessageId` dari dua snapshot.
+     */
     private suspend fun fetchIncremental(initial: Boolean) {
+        fetchMutex.withLock { fetchIncrementalLocked(initial) }
+    }
+
+    private suspend fun fetchIncrementalLocked(initial: Boolean) {
         if (!config.isConfigured) return
         if (initial) isLoadingMessages = true
-        val res = spaceClient.fetchMessages(config, afterId = if (initial) 0L else lastMessageId)
+        var after = if (initial) 0L else lastMessageId
+        val collected = mutableListOf<SpaceMessage>()
+        var failure: Throwable? = null
+        // Halaman berisi maksimal PAGE_LIMIT pesan (terlama lebih dulu), jadi terus
+        // minta setelah id terakhir sampai halaman terakhir atau batas riwayat tercapai.
+        while (true) {
+            val res = spaceClient.fetchMessages(config, afterId = after)
+            val fetched = res.getOrElse { err ->
+                failure = err
+                emptyList()
+            }
+            if (res.isFailure) break
+            collected += fetched
+            val newest = fetched.maxOfOrNull { it.id } ?: break
+            if (newest <= after) break
+            after = newest
+            if (fetched.size < CloudflareSpaceClient.PAGE_LIMIT || collected.size >= MAX_ROOM_HISTORY) break
+        }
         if (initial) isLoadingMessages = false
-        res.onSuccess { fetched ->
-            isConnected = true
-            if (errorMessage?.contains("memuat", ignoreCase = true) == true) {
-                errorMessage = null
-            }
-            if (initial) {
-                messages = fetched
-            } else if (fetched.isNotEmpty()) {
-                val existingIds = messages.map { it.id }.toHashSet()
-                val appended = fetched.filter { it.id !in existingIds }
-                if (appended.isNotEmpty()) {
-                    messages = (messages + appended).takeLast(200)
-                }
-            }
-            lastMessageId = messages.maxOfOrNull { it.id } ?: lastMessageId
-        }.onFailure { err ->
-            if (initial) {
-                isConnected = false
+        val err = failure
+        if (err != null) {
+            // Kegagalan polling lanjutan juga berarti room TIDAK terhubung:
+            // badge "Live" tidak boleh bertahan dari status lama.
+            isConnected = false
+            if (initial || errorMessage.isNullOrBlank()) {
                 errorMessage = err.localizedMessage ?: "Gagal memuat pesan Space"
+            }
+            return
+        }
+        isConnected = true
+        if (errorMessage?.contains("memuat", ignoreCase = true) == true) {
+            errorMessage = null
+        }
+        if (initial) {
+            messages = collected.takeLast(MAX_ROOM_HISTORY)
+        } else if (collected.isNotEmpty()) {
+            val existingIds = messages.map { it.id }.toHashSet()
+            val appended = collected.filter { it.id !in existingIds }
+            if (appended.isNotEmpty()) {
+                messages = (messages + appended).takeLast(MAX_ROOM_HISTORY)
+            }
+        }
+        lastMessageId = messages.maxOfOrNull { it.id } ?: lastMessageId
+    }
+
+    /** Riwayat room saat ini sebagai Markdown siap arsip. */
+    fun exportHistoryMarkdown(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        return buildString {
+            appendLine("# Muse Space #${config.normalizedRoom}")
+            appendLine()
+            appendLine("Server: ${config.normalizedBaseUrl}")
+            appendLine("Pesan: ${messages.size}")
+            appendLine()
+            messages.sortedBy { it.id }.forEach { msg ->
+                val waktu = if (msg.createdAt > 0) fmt.format(Date(msg.createdAt)) else "-"
+                appendLine("## [${msg.id}] ${msg.sender} (${msg.role})")
+                appendLine("_${waktu}_")
+                appendLine()
+                appendLine(msg.text)
+                appendLine()
             }
         }
     }
@@ -566,7 +683,10 @@ internal class GroupRoom(
                 if (messages.none { it.id == created.id }) {
                     messages = (messages + created).takeLast(200)
                 }
-                lastMessageId = maxOf(lastMessageId, created.id)
+                // Jangan majukan lastMessageId dari POST lokal: pesan lain
+                // yang belum ter-fetch ber-id lebih kecil akan terlewat
+                // permanen. Polling berikutnya mengambil semuanya dan
+                // dedupe berdasarkan id.
                 isConnected = true
 
                 if (webBridge != null && dispatchTargets.isNotEmpty()) {
@@ -628,12 +748,13 @@ internal class GroupRoom(
             val failures = mutableListOf<String>()
             val readyTargets = mutableListOf<RoomMember>()
 
+            // hasSavedCookie hanyalah petunjuk UI yang bisa basi (cookie
+            // profil belum ter-flush / profil belum dibuka sesi ini).
+            // Jangan menolak dispatch karenanya: bridge membuka WebView
+            // dan memeriksa halaman hidup, lalu melaporkan LOGIN_REQUIRED
+            // hanya bila halaman itu benar-benar meminta login.
             for (member in targets) {
-                if (!member.hasSavedCookie) {
-                    failures.add("${member.account.label} belum login di muse.ai")
-                } else {
-                    readyTargets.add(member)
-                }
+                readyTargets.add(member)
             }
 
             if (readyTargets.isEmpty()) {
@@ -708,7 +829,7 @@ internal class GroupRoom(
                                                     if (messages.none { it.id == savedReply.id }) {
                                                         messages = (messages + savedReply).takeLast(200)
                                                     }
-                                                    lastMessageId = maxOf(lastMessageId, savedReply.id)
+                                                    // lastMessageId hanya dimajukan oleh fetch.
                                                 }.onFailure { err ->
                                                     val clean = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "gagal simpan ke Space"
                                                     failures.add(
@@ -847,6 +968,8 @@ private fun extractMentionedMembers(
         candidate.account.label.isNotBlank() && labelPattern.containsMatchIn(text)
     }
 }
+
+private const val MAX_ROOM_HISTORY = 500
 
 private fun buildRoomMembers(
     accounts: List<MuseAccount>,

@@ -89,6 +89,8 @@ data class MuseAccount(
     val sessionExpired: Boolean = false,
     val unreadCount: Int = 0,
     val pendingApprovalsCount: Int = 0,
+    val autoApprovedCount: Int = 0,
+    val lastAutoApprovedAtEpochMs: Long = 0L,
     val scheduledTasks: List<String> = emptyList()
 ) {
     val accentColor: Color

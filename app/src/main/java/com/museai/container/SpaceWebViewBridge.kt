@@ -13,6 +13,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import kotlin.coroutines.resume
 
@@ -494,15 +495,20 @@ internal class SpaceWebViewBridge(
 
     private suspend fun evalJson(webView: WebView, script: String): JSONObject? =
         withContext(Dispatchers.Main) {
-            suspendCancellableCoroutine { cont ->
-                runCatching {
-                    webView.evaluateJavascript(script) { raw ->
-                        if (!cont.isActive) return@evaluateJavascript
-                        val parsed = parseEvaluatedJson(raw)
-                        cont.resume(parsed)
+            // A destroyed or hung WebView may never invoke the JS callback;
+            // without a deadline the whole dispatch waits forever with no
+            // status and no error. Time out as "no answer".
+            withTimeoutOrNull(5_000L) {
+                suspendCancellableCoroutine { cont ->
+                    runCatching {
+                        webView.evaluateJavascript(script) { raw ->
+                            if (!cont.isActive) return@evaluateJavascript
+                            val parsed = parseEvaluatedJson(raw)
+                            cont.resume(parsed)
+                        }
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(null)
                     }
-                }.onFailure {
-                    if (cont.isActive) cont.resume(null)
                 }
             }
         }
